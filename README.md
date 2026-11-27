@@ -3,7 +3,7 @@
 Extensions for the [pi coding agent](https://github.com/earendil-works/pi), written while using pi as a daily driver: session handovers, a one-line focus display, model tiers with provider facts, question boxes, a delete guard, and about forty smaller pieces.
 
 > **Made by [Jakob Possert](https://japossert.com) at [EvoBioSys](https://evobiosys.org).**
-> If these are useful to you, have a look at **[Trusted Tech](https://evobiosys.org/trusted-tech)**: open-source tools that leave you in charge, running on your device where possible, paid only where convenience costs real money.
+> If these are useful to you, have a look at **[trust-tech.app](https://evobiosys.org/trusted-tech)**: open-source tools that leave you in charge, running on your device where possible, paid only where convenience costs real money.
 
 ## What is in here
 
@@ -163,4 +163,4 @@ Five files derive from pi's own examples and keep pi's MIT licence for those por
 
 - EvoBioSys: https://evobiosys.org
 - Jakob Possert: https://japossert.com
-- Trusted Tech: https://evobiosys.org/trusted-tech
+- trust-tech.app: https://evobiosys.org/trusted-tech
