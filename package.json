@@ -1,0 +1,43 @@
+{
+  "name": "4pi",
+  "version": "0.1.0",
+  "description": "Extensions for the pi coding agent: handovers, focus line, model tiers, question boxes, delete guard and more.",
+  "type": "module",
+  "private": true,
+  "license": "(LicenseRef-AMPL-1.0 AND MIT)",
+  "author": "Jakob Possert (https://japossert.com)",
+  "homepage": "https://evobiosys.org",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Evobiosys/4pi.git"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "coding-agent"
+  ],
+  "scripts": {
+    "test": "node --test extensions/*_test.ts extensions/subagent/*_test.ts",
+    "typecheck": "tsc -p ."
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": [
+      "extensions/undo.ts",
+      "extensions/clear.ts",
+      "extensions/resume-hint.ts",
+      "extensions/draft-autosave.ts",
+      "extensions/auto-continue-extension.ts",
+      "extensions/reload-extension.ts",
+      "extensions/stash-extension.ts",
+      "extensions/question-extension.ts",
+      "extensions/scroll-freeze-extension.ts",
+      "extensions/click-scroll-extension.ts",
+      "extensions/compact-extension.ts",
+      "extensions/interrupt-hint.ts",
+      "extensions/focus.ts"
+    ]
+  }
+}

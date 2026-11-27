@@ -1,0 +1,6 @@
+.remember/
+roadmaps/
+node_modules/
+*.bak*
+.rollback-repo/
+.DS_Store

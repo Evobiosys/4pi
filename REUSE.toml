@@ -1,0 +1,19 @@
+version = 1
+
+[[annotations]]
+path = ["**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Jakob Possert-Bienzle"
+SPDX-License-Identifier = "LicenseRef-AMPL-1.0"
+
+[[annotations]]
+path = [
+  "extensions/subagent/index.ts",
+  "extensions/subagent/agents.ts",
+  "extensions/gondolin-sandbox.ts",
+  "extensions/afk-extension.ts",
+  "extensions/question-extension.ts",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = ["2026 Earendil Inc.", "2026 Jakob Possert-Bienzle"]
+SPDX-License-Identifier = "MIT AND LicenseRef-AMPL-1.0"
