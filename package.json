@@ -37,7 +37,8 @@
       "extensions/click-scroll-extension.ts",
       "extensions/compact-extension.ts",
       "extensions/interrupt-hint.ts",
-      "extensions/focus.ts"
+      "extensions/focus.ts",
+      "extensions/response-count-extension.ts"
     ]
   }
 }
