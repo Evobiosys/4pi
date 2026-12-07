@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: LicenseRef-AMPL-1.0
 /**
  * /done — run a prompt to completion, then rename the session "done_…", exit pi and close its own
  * Terminal window (matched by tty, never "the front window").
@@ -16,9 +15,11 @@
  * immediate close skips that.
  */
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { matchesKey } from "@earendil-works/pi-tui";
+/** pi runs as an rpc child (e.g. of a voice front end): /done must not shut that child down. Kept local so this file stands alone. */
+const isRpcMode = (argv: readonly string[]): boolean => argv.some((a, i) => a === "--mode" && argv[i + 1] === "rpc");
 
 const PREFIX = "done_";
 const FLAG = /(?:^|\s)--do(?:\s+|$)/;
@@ -36,7 +37,7 @@ export function hasOpenItem(text: string): boolean {
   });
 }
 
-function lastAssistant(entries: readonly any[]): any {
+export function lastAssistant(entries: readonly any[]): any {
   for (let i = entries.length - 1; i >= 0; i--) {
     const m = entries[i]?.type === "message" ? entries[i].message : undefined;
     if (m?.role === "assistant") return m;
@@ -44,7 +45,7 @@ function lastAssistant(entries: readonly any[]): any {
   return undefined;
 }
 
-function textOf(m: any): string {
+export function textOf(m: any): string {
   const c = m?.content;
   return typeof c === "string" ? c : (c ?? []).map((p: any) => (p?.type === "text" ? p.text : "")).join("\n");
 }
@@ -93,14 +94,39 @@ function closeWindowOfTty(tty: string): void {
   spawn("/bin/zsh", ["-c", script], { detached: true, stdio: "ignore" }).unref();
 }
 
+/** Terminal tab background before any /done tint (read once, so tints set absolute values and never stack). */
+let origColor: [number, number, number] | undefined;
+/** Tint this session's Terminal tab part-way toward light grey: 0.5 = done (same mix as a demoted 1Prio session in prio_background.ts), 0.25 = /done cancelled (between regular and done). Idempotent per level; failures silent. */
+function tintTabOfTty(tty: string, fraction: number): void {
+  if (!tty) return;
+  const find = `tell application "Terminal"
+    repeat with w in windows
+      repeat with t in tabs of w
+        if tty of t is "/dev/${tty}" then
+          %BODY%
+        end if
+      end repeat
+    end repeat
+  end tell`;
+  if (!origColor) {
+    const r = spawnSync("osascript", ["-e", find.replace("%BODY%", 'set c to background color of t\n return ((item 1 of c) as text) & "," & ((item 2 of c) as text) & "," & ((item 3 of c) as text)')], { encoding: "utf8" });
+    const v = (r.stdout || "").trim().split(",").map(Number);
+    if (v.length !== 3 || v.some((n) => !Number.isFinite(n))) return;
+    origColor = [v[0], v[1], v[2]];
+  }
+  const [r, g, b] = origColor.map((c) => Math.round(c + (16000 - c) * fraction));
+  spawnSync("osascript", ["-e", find.replace("%BODY%", `set background color of t to {${r}, ${g}, ${b}}\n return`)], { encoding: "utf8" });
+}
+const greyTabOfTty = (tty: string): void => tintTabOfTty(tty, 0.5);
+
 /**
  * /done that has real work to wait for: minimize this session's Terminal window like ⌘M does
- * through the optional command in env PI_MINIMIZE_CMD (called with the Terminal window id; skipped when unset).
- * Window found by tty identity; any failure is silent and leaves the window as it is. Not called when /done closes at once.
+ * (Hammerspoon stageMinimize.minimizeToDock, pill included). Window found by tty identity; any
+ * failure is silent and leaves the window as it is. Not called when /done closes at once.
  */
 function minimizeWindowOfTty(tty: string): void {
-  const cmd = process.env.PI_MINIMIZE_CMD;
-  if (!tty || !cmd) return;
+  if (!tty) return;
+  greyTabOfTty(tty);
   const script = `
     id=$(osascript -e 'tell application "Terminal"
       repeat with w in windows
@@ -109,7 +135,7 @@ function minimizeWindowOfTty(tty: string): void {
         end repeat
       end repeat
     end tell' 2>/dev/null)
-    [[ "$id" == <-> ]] && ${cmd} "$id" >/dev/null 2>&1`;
+    [[ "$id" == <-> ]] && /opt/homebrew/bin/hs -c "local w = hs.window.get($id); if w and stageMinimize then stageMinimize.minimizeToDock(w, '⌘M') end" >/dev/null 2>&1`;
   spawn("/bin/zsh", ["-c", script], { detached: true, stdio: "ignore" }).unref();
 }
 
@@ -158,8 +184,11 @@ export default function (pi: ExtensionAPI) {
   };
 
   const finish = (rawBase: string, tty: string, ctx: any) => {
+    // Jarvis's own rpc child (--mode rpc) has no window and must outlive a spoken /done
+    if (isRpcMode(process.argv)) return void ctx.ui.notify("/done: not available in Jarvis's own chat; session stays open", "info");
     const base = cleanBase(rawBase, ctx);
     if (!base.startsWith(PREFIX)) pi.setSessionName(PREFIX + base);
+    greyTabOfTty(tty);
     closeWindowOfTty(tty);
     ctx.shutdown();
   };
@@ -173,6 +202,7 @@ export default function (pi: ExtensionAPI) {
         disarm = undefined;
         cancel();
         ctx.ui.notify("/done cancelled: you typed into the input box; session stays open", "info");
+        tintTabOfTty(ownTty(), 0.25);
       }
       if (!override) return undefined;
       if (matchesKey(data, "alt+enter") && ctx.ui.getEditorText().trim() === "") {
@@ -212,11 +242,13 @@ export default function (pi: ExtensionAPI) {
 
       const arm = (base: string, from: number) => {
         armed = true;
+        pi.events.emit("done:armed", {});
         minimizeWindowOfTty(tty);
         const off = pi.on("agent_settled", async (ev, sctx) => {
           off();
           armed = false;
           disarm = undefined;
+          pi.events.emit("done:disarmed", {});
           if (sctx.ui.getEditorText().trim() !== "") return void sctx.ui.notify("/done: input box holds text; session stays open", "warning");
           const last = lastAssistant(sctx.sessionManager.getEntries().slice(from));
           const reason = ev.aborted || last?.stopReason === "aborted" ? "aborted"
@@ -227,7 +259,7 @@ export default function (pi: ExtensionAPI) {
           if (reason) return void sctx.ui.notify(`/done: not successful (${reason}); session stays open`, "warning");
           finish(base, tty, sctx);
         });
-        disarm = () => { off(); armed = false; };
+        disarm = () => { off(); armed = false; pi.events.emit("done:disarmed", {}); };
         return off;
       };
 
@@ -252,6 +284,7 @@ export default function (pi: ExtensionAPI) {
       } catch (e) {
         off();
         armed = false;
+        pi.events.emit("done:disarmed", {});
         ctx.ui.notify(`/done: could not send prompt (${e}); session stays open`, "error");
       }
     },
