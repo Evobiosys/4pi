@@ -1,10 +1,9 @@
-// SPDX-License-Identifier: LicenseRef-AMPL-1.0
 // Window title + auto session name (mechanical, zero model cost).
 // Session name  = the SesPrio statusline body = "<context>, <sub-context>: <step>"
 //   composed from the `#active` line of the per-session roadmaps/companion_<sid>.md (context, sub, step)
 //   — exactly what the SesPrio statusline shows
 //   ("ctx, sub: step"; sub-only keeps its leading comma; bare step → ":step").
-// Window title  = <uuid-firstword> - <session name> - <folder>
+// Window title  = <session name> | pi - <uuid-firstword> - <folder>
 // The name auto-updates when the roadmap's #active line changes (outliner edit / external edit /
 // LLM field fill) via file watchers, and on agent_settled. /title <text> sets a manual override.
 // Zero model tokens: no LLM — name is read from the per-session roadmap file.
@@ -18,13 +17,16 @@ import { watch } from "node:fs";
 import { join, basename } from "node:path";
 import { homedir } from "node:os";
 import { readTail, companionPath } from "./roadmap_blocks.ts";
+import { fallbackName } from "./session_fallback_name.ts";
+import { dueAt, makeLabel, readStored, writeStored, userPrompts } from "./session_label.ts";
 
-const sessionKey = (id: string): string => /^pi\d{6}/.test(id) ? id : (id || "session").split("-")[0].slice(0, 8);   // time ids (pi000000_1227[SS]) are their own key; legacy UUIDs keep the first 8 chars
+const sessionKey = (id: string): string => /^pi\d{6}/.test(id) ? id : (id || "session").split("-")[0].slice(0, 8);   // time ids (pi261015_1227[SS]) are their own key; legacy UUIDs keep the first 8 chars
 export default function (pi: ExtensionAPI) {
   let manualTitle: string | null = null;
+  let topicLabel = "", labelBusy = false;
   let spinTimer: NodeJS.Timeout | undefined, spinPhase = 0, spinCtx: any, spinName = "";   // ◐/◑ alternate on the terminal title only (setSessionName would append a session entry per tick)
   let working = false;   // agent turn running → "◐ " leads the window title (like Claude Code)
-  let asking = false;    // question box open, waiting for the user → "? " leads the spinner (visible in Mission Control / tray)
+  let asking = false;    // question box open, waiting for Jakob → "? " leads the spinner (visible in Mission Control / tray)
   let bgWork = false;    // a real background task runs: it holds a marker file in /tmp/pi-bg-work/<session id>/ (task: `touch` it at start, `rm` it at the end)
   const spinning = () => bgWork || (!asking && working);   // a waiting question suspends the turn: moon only if background work runs
   const moon = () => spinning() ? (spinPhase ? "◑ " : "◐ ") : "";
@@ -70,7 +72,7 @@ export default function (pi: ExtensionAPI) {
     return s.trim().slice(0, 80);
   }
   // pending 1Prio/SesPrio suggestion (theonething writes it as `sug` into roadmap-pid/<pid>.json) → " → ctx \"…\"" suffix,
-  // so the title, the broadcast overlay and voice overlays (title / session-name readers) show it without opening the view.
+  // so the title, the broadcast overlay and Jarvis (title / session-name readers) show it without opening the view.
   const PID_JSON = join(homedir(), ".pi", "agent", "roadmap-pid", `${process.pid}.json`);
   async function sugRaw(): Promise<string> {
     try { const sug = JSON.parse(await readFile(PID_JSON, "utf8")).sug; return sug ? String(sug) : ""; } catch { return ""; }
@@ -94,12 +96,22 @@ export default function (pi: ExtensionAPI) {
       const focus = (shown && lines.some(l => l.trim() === shown) ? shown : (lines[0] ?? "").trim()).slice(0, 80);
       if (focus) return mark + focus;
     }
-    const { ctx: c, sub, step } = await sesState();
-    // a pending `ctx "…"` / `sub "…"` suggestion takes its own slot (context first, then sub, then step, like the statusline); other suggestions stay a suffix
+    const st = await sesState(); const { sub, step } = st;
+    const c = st.ctx || topicLabel;   // no SesPrio context: the session's own topic label (pc24/Haiku, set below)
+    // the title starts with exactly what the statusline body shows; every pending suggestion trails as a suffix (the statusline draws it right-aligned after the body)
     const sug = await sugRaw();
-    const m = /^(ctx|sub)\s+"(.*)"$/.exec(sug);
-    const base = m ? composeTitle(m[1] === "ctx" ? `${m[2]}?` : c, m[1] === "sub" ? `${m[2]}?` : sub, step) : composeTitle(c, sub, step) + (sug ? ` → ${sug.slice(0, 50)}` : "");
-    return base ? mark + base : mark.trim();
+    const base = composeTitle(c, sub, step) + (sug ? ` → ${sug.slice(0, 50)}` : "");
+    if (base) return mark + base;
+    // nothing in SesPrio: never leave the /resume list blank; first prompt + session id keep the session recognisable
+    try {
+      const sid = uuidFirstWord(ctx), entries = ctx.sessionManager?.getEntries?.() ?? ctx.sessionManager?.getBranch?.() ?? [];
+      return mark + fallbackName(entries, sid, folderTitle(ctx));
+    } catch { return mark.trim(); }
+  }
+  // "<ctx, sub: step> | pi - <sid> - <folder>": the session name leads so truncated tabs stay readable; sid + folder trail for matchers
+  function titleOf(ctx: any, shown: string): string {
+    const tail = [uuidFirstWord(ctx), folderTitle(ctx)].filter(Boolean).join(" - ");
+    return (shown ? shown + " | pi" : "pi") + (tail ? " - " + tail : "");
   }
   async function apply(ctx: any) {
     const name = await nameFor(ctx);
@@ -107,12 +119,14 @@ export default function (pi: ExtensionAPI) {
     // in the session NAME (right before it); our own title is set after, for the uuid-led form.
     const mark = flag() + (spinning() ? "◐ " : "");
     const shown = name ? mark + name : mark.trim();
-    const win = bang() + [uuidFirstWord(ctx), shown, folderTitle(ctx)].filter(Boolean).join(" - ");
-    if (shown) try { pi.setSessionName(shown); } catch {}
+    const win = bang() + titleOf(ctx, shown);
+    // only on a CHANGE: every setSessionName appends a session_info entry, and apply() runs every few seconds
+    // (idle sessions had grown by ~50,000 identical entries, 35 MB; found 2026-11-28)
+    if (shown) try { if (pi.getSessionName() !== shown) pi.setSessionName(shown); } catch {}
     spinName = name;
     // a stale ctx (after reload/session replacement, or a subagent process shutting down) throws on .ui access
     try {
-      ctx.ui?.setTitle?.(working || asking || decision || action || handingOver || autoArmed || waitingJobs ? bang() + [uuidFirstWord(ctx), lead() + name, folderTitle(ctx)].filter(Boolean).join(" - ") : win);
+      ctx.ui?.setTitle?.(working || asking || decision || action || handingOver || autoArmed || waitingJobs ? bang() + titleOf(ctx, lead() + name) : win);
       ctx.ui?.setStatus?.("session-title", undefined);
     } catch {}
   }
@@ -143,7 +157,7 @@ export default function (pi: ExtensionAPI) {
     watchTimer.unref?.();
   }
 
-  /** tty → session id, so an external popup script can name the pi session behind a Claude subagent's popup (its own env carries a foreign id). */
+  /** tty → session id, so ask_ready.sh can name the pi session behind a Claude subagent's popup (its own env carries a foreign id). */
   function registerTty(ctx: any) {
     try {
       const sid = ctx.sessionManager?.getSessionId?.() || "";
@@ -159,6 +173,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_e, ctx) => {
     manualTitle = null;
     const sid = sessionKey(ctx.sessionManager?.getSessionId?.() || process.env.PI_SESSION_ID || "session");
+    topicLabel = readStored(sid).label;
     roadmapFile = companionPath(join(ctx.cwd, "roadmaps"), sid);
     legacyCurstep = join(ctx.cwd, "roadmaps", `curstep_${sid}.txt`);
     legacySesprio = join(ctx.cwd, "roadmaps", `sesprio_${sid}.md`);
@@ -173,7 +188,7 @@ export default function (pi: ExtensionAPI) {
       try {
         spinPhase ^= 1;
         const c = spinCtx; if (!c) return stopSpin();
-        c.ui.setTitle(bang() + [uuidFirstWord(c), lead() + spinName, folderTitle(c)].filter(Boolean).join(" - "));
+        c.ui.setTitle(bang() + titleOf(c, lead() + spinName));
       } catch { stopSpin(); }   // stale ctx after reload/new: stop quietly
     }, 700);
     spinTimer.unref?.();
@@ -183,7 +198,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", (_e, ctx) => {   // a /reload re-creates this module: recover the flag from the last assistant message
     lastCtx = ctx;
     try {
-      const msgs = (ctx.sessionManager.getBranch() as any[]).filter((x: any) => x.type === "message" && x.message?.role === "assistant");
+      const msgs = ctx.sessionManager.getBranch().filter((x: any) => x.type === "message" && x.message?.role === "assistant");
       const lastMsg = msgs[msgs.length - 1]?.message;
       if (lastMsg) scanReply(replyText(lastMsg));
     } catch { /* fresh session */ }
@@ -199,11 +214,23 @@ export default function (pi: ExtensionAPI) {
       scanReply(replyText(last));
     } catch { decision = false; }
   });
-  pi.on("input", async (e: any, ctx) => {   // the user confirms the action ("done", "erledigt", "did it", "ran it") → ❕ clears
+  pi.on("input", async (e: any, ctx) => {   // Jakob confirms the action ("done", "erledigt", "did it", "ran it") → ❕ clears
     if (action && /\b(done|erledigt|did it|ran it|finished)\b/i.test(String(e?.text ?? ""))) { action = false; await apply(ctx).catch(() => {}); }
     return { action: "continue" };
   });
-  pi.on("agent_settled", async (_e, ctx) => { working = false; if (!bgWork) asking = false; stopSpin(); spinPhase = 0; await apply(ctx).catch(() => {}); if (bgWork) startSpin(ctx); });
+  async function refreshLabel(ctx: any) {
+    if (labelBusy) return;
+    try {
+      const sid = sessionKey(ctx.sessionManager?.getSessionId?.() || process.env.PI_SESSION_ID || "session");
+      const stored = readStored(sid); if (stored.label && !topicLabel) topicLabel = stored.label;
+      const prompts = userPrompts(ctx.sessionManager?.getEntries?.() ?? ctx.sessionManager?.getBranch?.() ?? []);
+      const at = dueAt(prompts.length, stored.at); if (at === undefined) return;
+      labelBusy = true;
+      const l = await makeLabel(prompts);
+      if (l) { topicLabel = l; writeStored(sid, l, at); await apply(ctx); }
+    } catch { /* stale ctx */ } finally { labelBusy = false; }
+  }
+  pi.on("agent_settled", async (_e, ctx) => { void refreshLabel(ctx); working = false; if (!bgWork) asking = false; stopSpin(); spinPhase = 0; await apply(ctx).catch(() => {}); if (bgWork) startSpin(ctx); });
   // The resume list shows the saved session NAME, so a "◐ " saved while working must not outlive the work. On shutdown clean
   // our own name; at startup strip stale "◐ " from every session file whose pi process is gone (crash / kill mid-turn).
   pi.on("session_shutdown", () => { stopWatch(); stopSpin(); if (working || asking) { working = asking = false; if (spinName) try { pi.setSessionName(spinName); } catch { /* stale */ } } });

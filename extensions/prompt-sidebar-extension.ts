@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: LicenseRef-AMPL-1.0
 // Perplexity-style prompt navigation, minimized.
 //
 // Persistent state = a 1-column green dot rail on the far left (always
@@ -19,7 +18,9 @@
 // the transcript and scanning for OSC 133;A (prompt-zone) lines that carry
 // the user-message background.
 //
-// Previous sessions: /new and /clear hand the chain of earlier session files to the
+// /undo keep (2026-12-08): exchanges the user undid but kept in context show as GREY dots in branch order; click opens the card, no jump.
+//
+// Previous sessions (2026-10-15): /new and /clear hand the chain of earlier session files to the
 // new session (pid-keyed carry file, then a custom entry so reload/resume keep it). Their prompts
 // show as GREY dots above the green ones; clicking a grey row opens the preview card (no jump).
 // Every list row ends in two buttons: 📌 pins it (dot turns yellow), → appends the prompt to the bottom of the
@@ -32,16 +33,18 @@
 import { readingPromptIndex } from "./reading_prompt.ts";
 import { HStack, type Component, type TUI, type TuiMouseEvent, type TuiMouseEventResult, visibleWidth, truncateToWidth, wrapTextWithAnsi, } from "@earendil-works/pi-tui";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { readFileSync, writeFileSync, unlinkSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, unlinkSync, mkdirSync, appendFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 const RAIL_WIDTH = 1;
 const LIST_WIDTH = 34;
-const BTN_SEND = "→", BTN_PIN = "📌";
+const BTN_SEND = "→", BTN_PIN = "📌", BTN_PINNED = "📍";   // pinned rows show 📍 (Jakob 2026-12-08, "for now")
 const BTNS = ` ${BTN_PIN} ${BTN_SEND}`;   // right end of every list row
 const MAX_PREV_SESSIONS = 5;
 const PREV_ENTRY = "prompt-sidebar-prev", PINS_ENTRY = "prompt-sidebar-pins", PIN_SECTION = "pinned-previous-prompts";
+const FYI_ENTRY = "fyi-log";   // custom entry written by the /fyi extension at answer time
+const KEPT_TYPE = "undo-kept";   // custom_message type written by the /undo extension
 const CARD_WIDTH = 56;
 const MAX_CARD_LINES = 14;
 
@@ -52,10 +55,13 @@ interface PromptItem {
   text: string;
   fullTime: string; // YYYY-MM-DD HH:MM:SS
   prevSession?: string;   // set = from an earlier session (grey)
+  kept?: boolean;   // undone with /undo keep: still in context, grey, no transcript row to jump to
 }
 
+interface FyiItem { id: string; q: string; tldr: string; detail: string; fullTime: string; after: number }   // after = index of the user prompt it followed (-1: none)
+
 interface SessionLike {
-  getBranch(): Array<{ type: string; id: string; timestamp: string; message?: { role?: string; content?: unknown } }>;
+  getBranch(): Array<{ type: string; id: string; timestamp: string; customType?: string; data?: any; details?: { prompt?: string }; message?: { role?: string; content?: unknown } }>;
 }
 
 interface ScrollViewLike {
@@ -112,6 +118,11 @@ class PromptNav implements Component {
   private myRoot: Component | undefined;
   private originalRoot: Component | undefined;
   private prompts: PromptItem[] = [];
+  private mixed: PromptItem[] = [];   // this.prompts plus kept-after-undo items, in branch order
+  private fyis: FyiItem[] = [];   // /fyi answers of this session (grey dot above the rail; own list, no regular prompts)
+  private fyiOpen = false;
+  private fyiCardExpanded = false; private fyiBtnRow = -1;
+  private fyiHandle: { hide(): void } | undefined;
   private lastSignature = "";
   private dotRow = -1;   // rail row of the 1Prio point (the footer's statusline row)
   private listOpen = false;
@@ -119,7 +130,7 @@ class PromptNav implements Component {
   private listHandle: { hide(): void } | undefined;
   private cardHandle: { hide(): void } | undefined;
   private green: (t: string) => string = (t) => `\x1b[32m${t}\x1b[39m`;
-  private readonly darkGreen = (t: string) => `\x1b[38;2;46;125;50m${t}\x1b[39m`;   // the prompt whose response is being read
+  private readonly darkGreen = (t: string) => `\x1b[38;2;46;125;50m${t}\x1b[39m`;   // the prompt whose response is being read (Jakob 2026-11-03)
   private readKey = "";
   private readIdx = -1;   // index into this.prompts
   private dim: (t: string) => string = (t) => `\x1b[2m${t}\x1b[0m`;
@@ -165,16 +176,35 @@ class PromptNav implements Component {
     const sig = branch.map((e) => e.id).join(",") + "|" + branch.length;
     if (sig === this.lastSignature) return;
     this.lastSignature = sig;
-    const items: PromptItem[] = [];
+    const items: PromptItem[] = [], mixed: PromptItem[] = [], fyis: FyiItem[] = [];
     for (const e of branch) {
+      if (e.type === "custom_message" && e.customType === "fyi-note") {   // retroactive: answers from before fyi-log existed still carry their hidden note (Q:/A: lines)
+        const m = /\nQ: ([\s\S]*?)\nA: ([\s\S]*)$/.exec(String((e as any).content ?? ""));
+        const last = fyis[fyis.length - 1];
+        if (m && !(last && last.q === m[1].trim())) { const [tldr, ...rest] = m[2].split("\n"); fyis.push({ id: e.id, q: m[1].trim(), tldr: tldr.trim(), detail: rest.join("\n").trim(), fullTime: fullTimestamp(e.timestamp), after: items.length - 1 }); }
+        continue;
+      }
+      if (e.type === "custom" && e.customType === FYI_ENTRY && e.data?.q) {
+        fyis.push({ id: e.id, q: String(e.data.q), tldr: String(e.data.tldr ?? ""), detail: String(e.data.detail ?? ""), fullTime: fullTimestamp(e.timestamp), after: items.length - 1 });
+        continue;
+      }
+      if (e.type === "custom_message" && e.customType === KEPT_TYPE && e.details?.prompt) {
+        mixed.push({ id: e.id, text: e.details.prompt, fullTime: fullTimestamp(e.timestamp), kept: true });
+        continue;
+      }
       if (e.type !== "message") continue;
       const msg = e.message;
       if (!msg || msg.role !== "user") continue;
       const text = extractText(msg.content);
       if (!text) continue;
-      items.push({ id: e.id, text, fullTime: fullTimestamp(e.timestamp) });
+      const it = { id: e.id, text, fullTime: fullTimestamp(e.timestamp) };
+      items.push(it);
+      mixed.push(it);
     }
     this.prompts = items;
+    this.mixed = mixed;
+    this.fyis = fyis;
+    if (!fyis.length) this.closeFyi();
     this.rebuildAll();
     // A branch change can shrink below the open card; clamp.
     if (this.cardIdx >= this.all.length) { this.closeCard(); }
@@ -189,13 +219,16 @@ class PromptNav implements Component {
 
   // grey (earlier sessions) then green; keep the newest when they outgrow the screen
   private rebuildAll(): void {
-    const rows = Math.max(1, (this.tui as any).terminal?.rows ?? 50);
-    this.all = [...this.side.prev(), ...this.prompts].slice(-rows);
+    const rows = Math.max(1, (this.tui as any).terminal?.rows ?? 50) - this.off();
+    this.all = [...this.side.prev(), ...this.mixed].slice(-Math.max(1, rows));
   }
+
+  /** rail rows taken above the prompt dots: 1 for the grey /fyi dot while the session has any /fyi answer */
+  private off(): number { return this.fyis.length ? 1 : 0; }
 
   private dot(p: PromptItem, glyph: string): string {
     if (this.side.isPinned(p)) return this.yellow(glyph);
-    if (p.prevSession) return this.muted(glyph);
+    if (p.prevSession || p.kept) return this.muted(glyph);
     return this.prompts[this.readIdx] === p ? this.darkGreen(glyph) : this.green(glyph);
   }
 
@@ -210,6 +243,20 @@ class PromptNav implements Component {
     this.readIdx = readingPromptIndex(this.promptRows(sv), sv.scrollTop, sv.viewportHeight, false);
   }
 
+  /** Screen row of the SesPrio (else 1Prio) label, read from the last drawn frame: the widgets stack in an order other extensions change, so the row is looked up, not computed. */
+  private labelRow(rows: number): number | undefined {
+    const lines: unknown = (this.tui as any).currentLayout?.lines;
+    if (!Array.isArray(lines)) return undefined;
+    const floor = Math.max(0, lines.length - Math.max(1, (globalThis as any).__piFooterRows ?? 1) - 30);
+    for (const label of ["SesPrio", "1Prio"]) {
+      for (let i = Math.min(lines.length, rows) - 1; i >= floor; i--) {
+        const plain = String(lines[i]).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+        if (plain.slice(RAIL_WIDTH).startsWith(label)) return i;
+      }
+    }
+    return undefined;
+  }
+
   // ---- layout column (the rail): one green dot per prompt ----
   render(_width: number): string[] {
     this.install(); // re-apply if a renderer switch dropped us
@@ -221,8 +268,9 @@ class PromptNav implements Component {
     // The 1Prio switch: a centred point "·" on the statusline row (outside the footer, left of the pi-uuid): white = 1Prio hidden, dim = shown.
     const rows = Math.max(1, (this.tui as any).terminal?.rows ?? 50), g = globalThis as any;
     g.__piRailDot = true;
-    this.dotRow = Math.max(0, rows - Math.max(1, g.__piFooterRows ?? 1));
+    this.dotRow = this.labelRow(rows) ?? Math.max(0, rows - Math.max(1, g.__piFooterRows ?? 1));   // beside the SesPrio label (1Prio session: the 1Prio label); statusline row only as the fallback
     const col = this.all.length === 0 ? [this.muted("·")] : this.all.map((p) => this.dot(p, "●"));
+    if (this.off()) col.unshift(this.fyiOpen ? this.muted("◉") : this.muted("●"));   // the /fyi dot, topmost
     while (col.length <= this.dotRow) col.push(" ");
     if (!this.side.dotShown()) { this.dotRow = -1; return col; }
     col[this.dotRow] = this.side.prioShown() ? this.dim("·") : (typeof this.theme?.fg === "function" ? this.theme.fg("text", "·") : "·");
@@ -232,7 +280,10 @@ class PromptNav implements Component {
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     this.install();
     if (event.type === "click" && event.button === "left") {
+      try { appendFileSync("/tmp/prio_dot_debug.log", `${new Date().toISOString()} click x=${event.x} y=${event.y} dotRow=${this.dotRow} footerRows=${(globalThis as any).__piFooterRows} rows=${(this.tui as any).terminal?.rows} mode=${(this.tui as any).mode}\n`); } catch { /* debug */ }
       if (event.y === this.dotRow) { this.side.togglePrio(); return { handled: true }; }
+      if (this.off() && event.y === 0) { this.toggleFyi(); return { handled: true, focus: true }; }
+      if (this.fyiOpen) this.closeFyi();
       this.toggleList();
       return { handled: true, focus: true };
     }
@@ -249,6 +300,7 @@ class PromptNav implements Component {
   }
 
   private closeAll(): void {
+    this.closeFyi();
     this.closeCard();
     this.closeList();
   }
@@ -276,10 +328,83 @@ class PromptNav implements Component {
     this.listHandle = tui.showOverlay(list, {
       nonCapturing: true,
       anchor: "top-left",
-      row: 0,
+      row: this.off(),
       col: RAIL_WIDTH,
       width: LIST_WIDTH,
     }) as { hide(): void };
+  }
+
+  // ---- /fyi list: only the fyi questions (no regular prompts); click = jump to where it was asked + card with the answer ----
+  private toggleFyi(): void {
+    if (this.fyiOpen) { this.closeFyi(); this.closeCard(); }
+    else { this.closeAll(); this.openFyi(); }
+    this.tui.requestRender();
+  }
+  private closeFyi(): void {
+    if (this.fyiHandle) { try { this.fyiHandle.hide(); } catch { /* ignore */ } this.fyiHandle = undefined; }
+    this.fyiOpen = false;
+  }
+  private openFyi(): void {
+    const tui = this.tui as any;
+    if (typeof tui.showOverlay !== "function") return;
+    this.fyiOpen = true;
+    const list: Component = {
+      render: (width: number) => this.renderFyiList(width),
+      invalidate: () => {},
+      handleMouse: (e: TuiMouseEvent) => this.handleFyiMouse(e),
+    };
+    this.fyiHandle = tui.showOverlay(list, { nonCapturing: true, anchor: "top-left", row: 0, col: RAIL_WIDTH, width: LIST_WIDTH }) as { hide(): void };
+  }
+  private renderFyiList(width: number): string[] {
+    const out = this.fyis.map((f) => `${this.muted("▎")} ${truncateToWidth(firstLine(f.q), Math.max(1, width - 2))}`);
+    return out.length ? out : [this.muted("· no /fyi")];
+  }
+  private handleFyiMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (event.type !== "click" || event.button !== "left") return undefined;
+    const f = this.fyis[event.y];
+    if (!f) return { handled: true };
+    this.fyiCardExpanded = false;
+    this.openTextCard((w) => this.renderFyiCard(f, w), event.screenY, (e) => this.fyiCardMouse(f, e));
+    if (f.after >= 0) this.jumpToPrompt(f.after);   // the transcript position where it was asked: right after that prompt
+    return { handled: true, focus: true };
+  }
+  /** Card: collapsed = header + TL;DR; [▾] expands to question + detail + [↩ continue] [⑂ /sub]. */
+  private renderFyiCard(f: FyiItem, width: number = CARD_WIDTH): string[] {
+    const tog = this.fyiCardExpanded ? "[▴]" : "[▾]";
+    const head0 = `${this.muted("▎")} ${this.dim(f.fullTime)}${this.muted(" · /fyi")}`;
+    const lines = [head0 + " ".repeat(Math.max(1, width - visibleWidth(head0) - tog.length)) + this.muted(tog)];
+    const acc = (t: string) => this.theme?.fg ? this.theme.fg("accent", t) : t;
+    if (this.fyiCardExpanded) lines.push(...wrapTextWithAnsi(`\x1b[3m${this.muted("? " + f.q)}\x1b[23m`, width));
+    lines.push(...wrapTextWithAnsi(acc("▸ " + f.tldr), width));
+    this.fyiBtnRow = -1;
+    if (this.fyiCardExpanded) {
+      if (f.detail) lines.push(...wrapTextWithAnsi(f.detail, width));
+      this.fyiBtnRow = Math.min(lines.length, MAX_CARD_LINES - 1);
+      lines.splice(this.fyiBtnRow, 0, "  " + acc("[↩ continue]") + "  " + acc("[⑂ /sub]"));
+    }
+    return lines.slice(0, MAX_CARD_LINES);
+  }
+  private fyiCardMouse(f: FyiItem, e: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (e.type !== "click" || e.button !== "left") return undefined;
+    if (e.y === 0) { this.fyiCardExpanded = !this.fyiCardExpanded; this.tui.requestRender(); return { handled: true }; }   // the toggle (whole header row)
+    if (this.fyiBtnRow >= 0 && e.y === this.fyiBtnRow) {
+      const c0 = 2, s0 = c0 + "[↩ continue]".length + 2;
+      if (e.x >= c0 && e.x < c0 + "[↩ continue]".length) { this.side.fyiContinue(f); this.closeCard(); this.tui.requestRender(); return { handled: true }; }
+      if (e.x >= s0 && e.x < s0 + "[⑂ /sub]".length) { this.side.fyiSub(f); this.closeCard(); this.tui.requestRender(); return { handled: true }; }
+      return { handled: true };
+    }
+    this.closeCard(); this.tui.requestRender(); return { handled: true };
+  }
+  private openTextCard(render: (width: number) => string[], screenY: number, onMouse?: (e: TuiMouseEvent) => TuiMouseEventResult | undefined): void {
+    this.closeCard();
+    const tui = this.tui as any;
+    if (typeof tui.showOverlay !== "function") return;
+    const card: Component = {
+      render: (w: number) => render(w), invalidate: () => {},
+      handleMouse: (e: TuiMouseEvent) => onMouse ? onMouse(e) : e.type === "click" && e.button === "left" ? (this.closeCard(), this.tui.requestRender(), { handled: true }) : undefined,
+    };
+    this.cardHandle = tui.showOverlay(card, { nonCapturing: true, anchor: "top-left", row: Math.max(0, screenY), col: RAIL_WIDTH + LIST_WIDTH, width: CARD_WIDTH, maxHeight: MAX_CARD_LINES }) as { hide(): void };
+    this.tui.requestRender();
   }
 
   private refreshListOverlay(): void {
@@ -300,7 +425,7 @@ class PromptNav implements Component {
     if (event.x >= btnX + 3) { this.side.send(p); return { handled: true }; }
     if (event.x >= btnX) { this.side.togglePin(p); this.tui.requestRender(); return { handled: true }; }
     this.openCard(idx, event.screenY);
-    if (!p.prevSession) this.jumpToPrompt(this.prompts.indexOf(p));   // earlier sessions: preview card only
+    if (!p.prevSession && !p.kept) this.jumpToPrompt(this.prompts.indexOf(p));   // earlier sessions: preview card only
     return { handled: true, focus: true };
   }
 
@@ -338,14 +463,14 @@ class PromptNav implements Component {
       const mark = this.dot(p, this.cardIdx === i ? "█" : "▎");
       const preview = truncateToWidth(firstLine(p.text), Math.max(1, inner - 2 - bw));
       const pad = " ".repeat(Math.max(0, inner - 2 - bw - visibleWidth(preview)));
-      lines.push(`${mark} ${p.prevSession ? this.muted(preview) : preview}${pad}${` ${this.side.isPinned(p) ? BTN_PIN : this.muted(BTN_PIN)} `}${this.muted(BTN_SEND)}`);
+      lines.push(`${mark} ${p.prevSession || p.kept ? this.muted(preview) : preview}${pad}${` ${this.side.isPinned(p) ? BTN_PINNED : this.muted(BTN_PIN)} `}${this.muted(BTN_SEND)}`);
     }
     if (lines.length === 0) lines.push(this.muted("· no prompts"));
     return lines;
   }
 
   private renderCard(p: PromptItem, width: number): string[] {
-    const header = `${this.dot(p, "▎")} ${this.dim(p.fullTime)}${p.prevSession ? this.muted(` · earlier session ${p.prevSession}`) : ""}`; // full timestamp WITH seconds
+    const header = `${this.dot(p, "▎")} ${this.dim(p.fullTime)}${p.prevSession ? this.muted(` · earlier session ${p.prevSession}`) : p.kept ? this.muted(" · kept after /undo") : ""}`; // full timestamp WITH seconds
     const body = wrapTextWithAnsi(p.text, width);
     const lines = [header, ...body];
     return lines.slice(0, MAX_CARD_LINES);
@@ -410,6 +535,8 @@ interface SideOps {
   prioShown(): boolean;
   dotShown(): boolean;
   togglePrio(): void;
+  fyiContinue(f: { q: string; tldr: string; detail: string }): void;
+  fyiSub(f: { q: string; tldr: string; detail: string }): void;
 }
 type Pin = { id: string; text: string; fullTime: string; prevSession?: string };
 
@@ -429,6 +556,8 @@ export default function (pi: ExtensionAPI) {
   const side: SideOps = {
     prioShown: () => prioShown, dotShown: () => dotShown,
     togglePrio: () => pi.events.emit("prio:toggle", {}),
+    fyiContinue: (f) => { pi.events.emit("fyi:continue", f); },   // fyi-extension shows the answer with its inline follow-up box open
+    fyiSub: (f) => ui?.setEditorText(`/sub Continue this /fyi side thread in depth.\nQ: ${f.q}\nA: ${f.tldr}${f.detail ? "\n" + f.detail : ""}`),
     prev: () => prevFiles.flatMap(readPrevPrompts),
     isPinned: (p) => pins.some((x) => x.id === p.id),
     togglePin: (p) => {
@@ -448,7 +577,7 @@ export default function (pi: ExtensionAPI) {
     if (!prev.length) return;
     event.systemPromptOptions.sections[PIN_SECTION] = [
       "<pinned-previous-prompts>",
-      "The user pinned these prompts from EARLIER sessions (before a /clear). They are their verbatim past words, given as context — not new instructions for this turn.",
+      "Jakob pinned these prompts from EARLIER sessions (before a /clear). They are his verbatim past words, given as context — not new instructions for this turn.",
       ...prev.map((p) => `[${p.fullTime}, session ${p.prevSession}]\n${p.text}`),
       "</pinned-previous-prompts>",
     ].join("\n\n");
