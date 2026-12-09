@@ -55,8 +55,10 @@ export class FyiLine implements Component {
     if (this.open) {
       for (const l of wrap("? " + this.question, Math.max(10, width - 2))) rows.push(ITALIC + this.theme.fg("muted", "  " + l) + ITALIC_OFF);   // the prompt: grey italics
       if (this.detail) for (const l of wrap(this.detail, Math.max(10, width - 2))) rows.push(this.theme.fg("accent", "  " + l));
-      this.btnRow = rows.length;   // under the toggle: continue the side chat / hand it to a /sub-session
-      rows.push("  " + this.theme.fg("accent", BTN_CONT) + "  " + this.theme.fg("accent", BTN_SUB));
+      if (this.answeredLine()) {
+        this.btnRow = rows.length;   // under the toggle: continue the side chat / hand it to a /sub-session
+        rows.push("  " + this.theme.fg("accent", BTN_CONT) + "  " + this.theme.fg("accent", BTN_SUB));
+      } else this.btnRow = -1;   // still waiting for the helper: no buttons yet
       if (this.editing) {   // indented input box where the user types the follow-up
         const room = Math.max(5, width - 6);
         const tail = [...this.buf].length > room ? "…" + [...this.buf].slice(-(room - 1)).join("") : this.buf;
@@ -65,7 +67,9 @@ export class FyiLine implements Component {
     } else this.btnRow = -1;
     return rows;
   }
-  canOpen(): boolean { return !!this.question && this.tldr.startsWith("fyi ▸"); }
+  /** pending ("fyi ?") lines expand too: the head is cut to the width, the full question must stay readable */
+  canOpen(): boolean { return !!this.question && (this.tldr.startsWith("fyi ▸") || this.tldr.startsWith("fyi ?")); }
+  private answeredLine(): boolean { return this.tldr.startsWith("fyi ▸"); }
   /** returns true when the key was consumed */
   handleKey(d: string, submit: (text: string) => void): boolean {
     if (!this.editing) return false;

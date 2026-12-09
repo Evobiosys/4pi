@@ -36,9 +36,16 @@ test("click on [✕] dismisses, does not toggle", () => {
   assert.equal(l.open, false);
 });
 
-test("pending line (fyi ?) has no toggle", () => {
-  const l = new FyiLine("fyi ? q …", "", "q", theme, () => {});
-  assert.ok(!l.render(40)[0].includes("["+"▾"+"]"));
+test("pending line (fyi ?) expands to the FULL question, no buttons", () => {
+  const long = "a deliberately long side question that no single terminal row can hold, so the head line must cut it while the expanded view keeps every word";
+  const l = new FyiLine("fyi ? " + long.slice(0, 20) + " …", "", long, theme, () => {});
+  assert.ok(l.render(40)[0].includes("[▾]"));
+  l.handleMouse(ok(3));
+  assert.equal(l.open, true);
+  const rows = l.render(40);
+  assert.ok(rows[0].includes("[▴]"));
+  assert.equal(rows.slice(1).map(r => r.replace(/\x1b\[[0-9;]*m/g, "").trim()).join(" ").replace(/\s+/g, " "), "? " + long);
+  assert.ok(!rows.some(r => r.includes("continue")));
   l.handleMouse(ok(3));
   assert.equal(l.open, false);
 });
