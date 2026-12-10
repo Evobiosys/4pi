@@ -29,6 +29,7 @@
       "extensions/clear.ts",
       "extensions/resume-hint.ts",
       "extensions/draft-autosave.ts",
+      "extensions/prompt-journal-extension.ts",
       "extensions/auto-continue-extension.ts",
       "extensions/reload-extension.ts",
       "extensions/stash-extension.ts",
