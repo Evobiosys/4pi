@@ -18,6 +18,7 @@ import { join, basename } from "node:path";
 import { homedir } from "node:os";
 import { readTail, companionPath } from "./roadmap_blocks.ts";
 import { fallbackName } from "./session_fallback_name.ts";
+import { readCosMark } from "./cos_mark.ts";
 import { dueAt, makeLabel, readStored, writeStored, userPrompts } from "./session_label.ts";
 
 const sessionKey = (id: string): string => /^pi\d{6}/.test(id) ? id : (id || "session").split("-")[0].slice(0, 8);   // time ids (pi261015_1227[SS]) are their own key; legacy UUIDs keep the first 8 chars
@@ -84,11 +85,13 @@ export default function (pi: ExtensionAPI) {
     const id = (await readFile(PRIO_FILE, "utf8").catch(() => "")).trim();
     return !!me && id.length >= 8 && (me === id || (/^[0-9a-f]{8,}$/i.test(id) && me.startsWith(id)));
   }
+  const COS_HOLONS = join(homedir(), ".pi", "state", "cos", "holons.json");
   const FOCUS_FILE = join(homedir(), ".claude", "focus.txt");
   const SHOWN_FILE = join(homedir(), ".claude", "focus-shown.txt");
   async function nameFor(ctx?: any): Promise<string> {
     const declared = !!ctx && await isDeclared(ctx);
-    const mark = declared ? "[x] " : "";
+    let me = ""; try { me = ctx?.sessionManager?.getSessionId?.() || ""; } catch { /* stale ctx */ }
+    const mark = (declared ? "[x] " : "") + readCosMark(COS_HOLONS, me || process.env.PI_SESSION_ID || "");   // ◇<holon> = project CoS (not global), shown in the resume list
     if (manualTitle) return mark + manualTitle;
     if (declared) {   // 1Prio session: the title follows the one thing (line 1 of focus.txt)
       const lines = (await readFile(FOCUS_FILE, "utf8").catch(() => "")).split("\n");
@@ -138,12 +141,12 @@ export default function (pi: ExtensionAPI) {
     try {   // the #active line changes inside the roadmap file → retitle
       const base = roadmapFile.split("/").pop() || "";
       const w = watch(join(roadmapFile, ".."), { recursive: false }, (_e, n) => { if (n === base) trigger(); });
-      if (w) watchers.push(w);
+      if (w) { w.unref?.(); watchers.push(w); }   // never keep a print-mode (-p) or subagent process alive
       const w3 = watch(join(PRIO_FILE, ".."), { recursive: false }, (_e, n) => { if (n === "1prio-session" || n === "focus.txt" || n === "focus-shown.txt") trigger(); });   // declaration / focus changes → re-title
-      if (w3) watchers.push(w3);
+      if (w3) { w3.unref?.(); watchers.push(w3); }   // never keep a print-mode (-p) or subagent process alive
       const pidBase = basename(PID_JSON);   // the suggestion slot changes → retitle
       const w2 = watch(join(PID_JSON, ".."), { recursive: false }, (_e, n) => { if (n === pidBase) trigger(); });
-      if (w2) watchers.push(w2);
+      if (w2) { w2.unref?.(); watchers.push(w2); }   // never keep a print-mode (-p) or subagent process alive
     } catch { /* ignore */ }
     // fs.watch can drop events (editor rename-swaps, long sessions): a 1 s poll of the composed name is the backstop
     let last = "";
@@ -199,7 +202,7 @@ export default function (pi: ExtensionAPI) {
     lastCtx = ctx;
     try {
       const msgs = ctx.sessionManager.getBranch().filter((x: any) => x.type === "message" && x.message?.role === "assistant");
-      const lastMsg = msgs[msgs.length - 1]?.message;
+      const lastMsg = (msgs[msgs.length - 1] as any)?.message;
       if (lastMsg) scanReply(replyText(lastMsg));
     } catch { /* fresh session */ }
     apply(ctx).catch(() => {});
@@ -230,7 +233,8 @@ export default function (pi: ExtensionAPI) {
       if (l) { topicLabel = l; writeStored(sid, l, at); await apply(ctx); }
     } catch { /* stale ctx */ } finally { labelBusy = false; }
   }
-  pi.on("agent_settled", async (_e, ctx) => { void refreshLabel(ctx); working = false; if (!bgWork) asking = false; stopSpin(); spinPhase = 0; await apply(ctx).catch(() => {}); if (bgWork) startSpin(ctx); });
+  // no UI (pi -p, every subagent process): no title to label, and the pc24/Haiku call (up to 85 s) held the process open after its answer
+  pi.on("agent_settled", async (_e, ctx) => { if (ctx.hasUI) void refreshLabel(ctx); working = false; if (!bgWork) asking = false; stopSpin(); spinPhase = 0; await apply(ctx).catch(() => {}); if (bgWork) startSpin(ctx); });
   // The resume list shows the saved session NAME, so a "◐ " saved while working must not outlive the work. On shutdown clean
   // our own name; at startup strip stale "◐ " from every session file whose pi process is gone (crash / kill mid-turn).
   pi.on("session_shutdown", () => { stopWatch(); stopSpin(); if (working || asking) { working = asking = false; if (spinName) try { pi.setSessionName(spinName); } catch { /* stale */ } } });
@@ -244,7 +248,8 @@ export default function (pi: ExtensionAPI) {
   async function sweepStaleSpinner(): Promise<void> {
     try {
       const root = join(homedir(), ".pi", "agent", "sessions");
-      const { stdout } = await execFileP("grep", ["-rlE", "--include=*.jsonl", '"name":"(◐|❓|❗|❕)', root], { maxBuffer: 8 << 20 }).catch(() => ({ stdout: "" }));
+      // only logs touched in the last 3 days (a crashed ◐ is recent): a full grep -r read 3.2 GB / 1,233 logs at every start (2026-12-13)
+      const { stdout } = await execFileP("find", [root, "-name", "*.jsonl", "-mtime", "-3", "-exec", "grep", "-lE", '"name":"(◐|❓|❗|❕)', "{}", "+"], { maxBuffer: 8 << 20, timeout: 20_000 }).catch(() => ({ stdout: "" }));
       const live = await liveSessionIds();
       for (const f of stdout.split("\n").filter(Boolean)) {
         const id = basename(f).replace(/\.jsonl$/, "").replace(/^[^_]*_/, "");
@@ -254,7 +259,7 @@ export default function (pi: ExtensionAPI) {
       }
     } catch { /* best-effort */ }
   }
-  pi.on("session_start", () => { void sweepStaleSpinner(); });
+  pi.on("session_start", (_e, ctx) => { if (ctx.hasUI && !Number(process.env.PI_SUBAGENT_DEPTH || 0)) void sweepStaleSpinner(); });   // never in pi -p / subagent processes: it held them open after their answer
 
   pi.registerCommand("title", {
     description: "Set/show the session + window title. /title [<new title>]",
