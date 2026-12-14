@@ -114,6 +114,7 @@ Several rows mention **claude-bridge**: the third-party package [`pi-claude-brid
 | `interrupt-hint.ts` | Plain Esc while the agent works shows "press Opt+Esc to interrupt" instead of doing nothing. | none (terminal input hook) | assumes `app.interrupt` remapped to Ctrl+Alt+[ in keybindings.json |
 | `screenshot-drop-extension.ts` | Copies a dragged macOS floating screenshot to a stable temp path before it vanishes. | none (terminal input hook) | macOS (`system_profiler`); `screenshot_drop.ts` |
 | `compact-extension.ts` | Replaces the compaction summary with verbatim user prompts + file operations + tool counts (zero model tokens). | none (hook `session_before_compact`) | none |
+| `edit_view.ts` | **diff-viewer 0.1.** A ```` ```edit ```` fence (`label:` / `orig:` / `edited:` / `score:`) renders a 3-way toggle: edited (green background), diff (red + green), original (grey); copyable; purple recommend score. A helper, not a standalone extension: your own extension imports it (wiring ≈ 10 lines). | fence in a model reply | none; test `edit_view_test.ts` |
 
 ### Safety
 
